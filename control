@@ -1,0 +1,9 @@
+Package: com.clickpod.app
+Name: ClickPod
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: MP3 player with a click wheel UI
+Maintainer: ClickPod
+Author: ClickPod
+Section: Multimedia
+Depends: firmware (>= 7.0)
