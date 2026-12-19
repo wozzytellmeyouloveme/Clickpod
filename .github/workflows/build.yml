@@ -1,0 +1,27 @@
+name: Build ClickPod
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos and tools
+        run: |
+          brew install ldid dpkg
+          git clone --recursive https://github.com/theos/theos.git $HOME/theos
+          curl -L https://github.com/theos/sdks/archive/master.tar.gz | tar -xz -C /tmp
+          mkdir -p $HOME/theos/sdks
+          cp -R /tmp/sdks-master/iPhoneOS9.3.sdk $HOME/theos/sdks/
+      - name: Build .deb and .ipa
+        run: |
+          export THEOS=$HOME/theos
+          make package FINALPACKAGE=1
+          ./make-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClickPod
+          path: |
+            packages/*.deb
+            ClickPod.ipa
