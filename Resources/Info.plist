@@ -5,6 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key><string>en</string>
 	<key>CFBundleDisplayName</key><string>ClickPod</string>
 	<key>CFBundleExecutable</key><string>ClickPod</string>
+	<key>CFBundleIconFiles</key><array><string>Icon.png</string><string>Icon@2x.png</string><string>Icon-60@2x.png</string></array>
 	<key>CFBundleIdentifier</key><string>com.clickpod.app</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>ClickPod</string>
