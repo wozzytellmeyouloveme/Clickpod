@@ -1,6 +1,14 @@
-# ClickPod
+<p align="center">
+  <img src="icon.png" alt="ClickPod icon" width="140">
+</p>
 
-An iPod-style MP3 player for jailbroken iPhones running iOS 7 (built for iOS 7.1.2, tested target: iPhone 4). The whole screen is a click wheel.
+<h1 align="center">ClickPod</h1>
+
+<p align="center">An iPod-style MP3 player for jailbroken iPhones on iOS 7</p>
+
+---
+
+Built for iOS 7.1.2 and tested on an iPhone 4. The whole screen is a click wheel.
 
 Plays `.mp3`, `.m4a`, `.aac`, `.wav` and `.aif` files. Shows the album cover, song name and album, with a blue and a black theme.
 
