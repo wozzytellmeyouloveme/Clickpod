@@ -14,6 +14,8 @@ static const CGFloat kCoverX0 = 185.0, kCoverY0 = 62.0,  kCoverX1 = 1047.0, kCov
 static const CGFloat kTextX0  = 219.0, kTextY0  = 812.0, kTextX1  = 1031.0, kTextY1  = 882.0;
 
 static NSString *const kThemeKey = @"ClickPodTheme";   // 0 = blue, 1 = black
+static NSString *const kAllSongsName = @"All Songs";   // the default playlist
+static const CGFloat kBarH = 38.0;                     // height of the pinned "Leave playlist" bar (same as a list row)
 
 typedef NS_ENUM(NSInteger, WheelZone) {
     WheelZoneNone = 0,
@@ -38,10 +40,16 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 @property (nonatomic, assign) CGRect coverRect;
 
 @property (nonatomic, assign) NSInteger theme;
-@property (nonatomic, strong) NSMutableArray *songs;   // array of file paths
+@property (nonatomic, strong) NSMutableArray *playlists;   // each: @{@"name": NSString, @"songs": NSArray of paths}. [0] = All Songs
+@property (nonatomic, assign) NSInteger openPlaylist;      // -1 = playlist list is showing, otherwise index into playlists
+@property (nonatomic, strong) NSArray *queue;              // paths being played (the playlist the song was started from)
+@property (nonatomic, copy) NSString *queueName;           // name of that playlist, so new songs join the queue
+@property (nonatomic, copy) NSString *currentPath;         // the song that is playing
 @property (nonatomic, strong) AVAudioPlayer *player;
-@property (nonatomic, assign) NSInteger currentIndex;  // index into songs
-@property (nonatomic, assign) NSInteger selectedRow;   // table row (row 0 = theme, rows 1... = songs)
+// Top level: row 0 = theme, rows 1... = playlists.  Inside a playlist: rows 0... = songs, -1 = the pinned Leave bar.
+@property (nonatomic, assign) NSInteger selectedRow;
+@property (nonatomic, strong) UIView *leaveBar;
+@property (nonatomic, strong) UILabel *leaveName;
 @property (nonatomic, assign) float volume;
 @property (nonatomic, strong) NSTimer *uiTimer;
 
@@ -132,10 +140,38 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     self.table.rowHeight = 38;
     [self.view addSubview:self.table];
 
+    // pinned "Leave playlist" bar: sits above the list and does not scroll with it
+    self.leaveBar = [[UIView alloc] initWithFrame:CGRectMake(cover.origin.x, cover.origin.y, cover.size.width, kBarH)];
+    self.leaveBar.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.97];
+    self.leaveBar.hidden = YES;
+    UIButton *leaveBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    leaveBtn.frame = self.leaveBar.bounds;
+    leaveBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    leaveBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 0);
+    leaveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [leaveBtn setTitle:@"\u2039  Leave playlist" forState:UIControlStateNormal];
+    [leaveBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [leaveBtn addTarget:self action:@selector(leavePlaylist) forControlEvents:UIControlEventTouchUpInside];
+    [self.leaveBar addSubview:leaveBtn];
+    self.leaveName = [[UILabel alloc] initWithFrame:CGRectMake(cover.size.width * 0.5, 0, cover.size.width * 0.5 - 14, kBarH)];
+    self.leaveName.backgroundColor = [UIColor clearColor];
+    self.leaveName.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    self.leaveName.font = [UIFont systemFontOfSize:13];
+    self.leaveName.textAlignment = NSTextAlignmentRight;
+    self.leaveName.userInteractionEnabled = NO;
+    [self.leaveBar addSubview:self.leaveName];
+    UIView *barLine = [[UIView alloc] initWithFrame:CGRectMake(0, kBarH - 1, cover.size.width, 1)];
+    barLine.backgroundColor = [UIColor colorWithWhite:1 alpha:0.2];
+    barLine.userInteractionEnabled = NO;
+    [self.leaveBar addSubview:barLine];
+    [self.view addSubview:self.leaveBar];
+
     self.volume = 0.8f;
-    self.songs = [NSMutableArray array];
-    self.currentIndex = -1;
-    [self scanForSongs];
+    self.openPlaylist = -1;
+    self.playlists = [NSMutableArray array];
+    self.queueName = kAllSongsName;
+    [self rescanLibrary];
+    self.queue = [self songsForPlaylistNamed:kAllSongsName];
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayback error:nil];
@@ -143,15 +179,15 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
     [self becomeFirstResponder];
 
-    if (self.songs.count == 0) {
+    if (self.queue.count == 0) {
         self.titleLabel.text = @"No songs found";
         self.albumLabel.text = @"Put .mp3 files in /var/mobile/Music";
     } else {
         self.titleLabel.text = @"ClickPod";
-        self.albumLabel.text = [NSString stringWithFormat:@"%lu songs", (unsigned long)self.songs.count];
+        self.albumLabel.text = [NSString stringWithFormat:@"%lu songs", (unsigned long)self.queue.count];
     }
     [self.table reloadData];
-    [self selectRow:(self.songs.count > 0 ? 1 : 0)];
+    [self selectRow:1];   // start on the All Songs playlist (the Theme row is just above it)
 
     self.uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(tick) userInfo:nil repeats:YES];
 }
@@ -215,14 +251,19 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 
 #pragma mark - Library
 
-- (void)scanForSongs {
-    NSArray *dirs = @[ @"/var/mobile/Music",
+// Rebuilds every playlist from the music folders. "All Songs" holds every song found, so new files show up in it by themselves.
+// Any sub-folder of /var/mobile/Music also becomes a playlist of its own.
+- (void)rescanLibrary {
+    NSString *musicRoot = @"/var/mobile/Music";
+    NSArray *dirs = @[ musicRoot,
                        @"/var/mobile/Media/Music",
                        @"/var/mobile/Media/Downloads",
                        [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject] ];
     NSSet *exts = [NSSet setWithObjects:@"mp3", @"m4a", @"aac", @"wav", @"aif", @"aiff", nil];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableSet *seen = [NSMutableSet set];
+    NSMutableArray *all = [NSMutableArray array];
+    NSMutableDictionary *folders = [NSMutableDictionary dictionary];   // folder name -> NSMutableArray of paths
     for (NSString *dir in dirs) {
         if (!dir) continue;
         NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
@@ -232,21 +273,67 @@ typedef NS_ENUM(NSInteger, WheelZone) {
             NSString *full = [dir stringByAppendingPathComponent:rel];
             if ([seen containsObject:full]) continue;
             [seen addObject:full];
-            [self.songs addObject:full];
+            [all addObject:full];
+            if ([dir isEqualToString:musicRoot]) {
+                NSArray *parts = [rel pathComponents];
+                if (parts.count > 1) {
+                    NSString *folder = parts[0];
+                    NSMutableArray *list = folders[folder];
+                    if (!list) { list = [NSMutableArray array]; folders[folder] = list; }
+                    [list addObject:full];
+                }
+            }
         }
     }
-    [self.songs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+    NSComparator byName = ^NSComparisonResult(NSString *a, NSString *b) {
         return [[a lastPathComponent] caseInsensitiveCompare:[b lastPathComponent]];
-    }];
+    };
+    [all sortUsingComparator:byName];
+
+    [self.playlists removeAllObjects];
+    [self.playlists addObject:@{ @"name": kAllSongsName, @"songs": all }];
+    NSArray *names = [[folders allKeys] sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
+    for (NSString *name in names) {
+        NSMutableArray *list = folders[name];
+        [list sortUsingComparator:byName];
+        [self.playlists addObject:@{ @"name": name, @"songs": list }];
+    }
 }
+
+// Re-reads the folders (picks up new songs) and keeps the open playlist and the play queue pointing at the right lists.
+- (void)refreshLibrary {
+    NSString *openName = nil;
+    if (self.openPlaylist >= 0 && self.openPlaylist < (NSInteger)self.playlists.count)
+        openName = self.playlists[self.openPlaylist][@"name"];
+    [self rescanLibrary];
+    self.openPlaylist = -1;
+    if (openName) {
+        for (NSUInteger i = 0; i < self.playlists.count; i++)
+            if ([self.playlists[i][@"name"] isEqualToString:openName]) { self.openPlaylist = (NSInteger)i; break; }
+    }
+    NSArray *q = [self songsForPlaylistNamed:self.queueName];
+    if (q) self.queue = q;
+}
+
+- (NSArray *)songsForPlaylistNamed:(NSString *)name {
+    for (NSDictionary *pl in self.playlists)
+        if ([pl[@"name"] isEqualToString:name]) return pl[@"songs"];
+    return nil;
+}
+
+- (BOOL)inPlaylist { return self.openPlaylist >= 0 && self.openPlaylist < (NSInteger)self.playlists.count; }
+
+- (NSArray *)openSongs { return [self inPlaylist] ? self.playlists[self.openPlaylist][@"songs"] : @[]; }
 
 - (NSString *)displayNameForPath:(NSString *)path {
     return [[path lastPathComponent] stringByDeletingPathExtension];
 }
 
-#pragma mark - Table (row 0 = theme switch, then the songs)
+#pragma mark - Table (top level: theme + playlists. Inside a playlist: its songs under the pinned Leave bar)
 
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return self.songs.count + 1; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
+    return [self inPlaylist] ? (NSInteger)[self openSongs].count : (NSInteger)self.playlists.count + 1;
+}
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"c"];
@@ -259,11 +346,18 @@ typedef NS_ENUM(NSInteger, WheelZone) {
         sel.backgroundColor = [UIColor colorWithRed:0.25 green:0.4 blue:0.85 alpha:1];
         c.selectedBackgroundView = sel;
     }
-    if (ip.row == 0) {
+    if ([self inPlaylist]) {
+        NSString *path = [self openSongs][ip.row];
+        NSString *name = [self displayNameForPath:path];
+        BOOL playing = [path isEqualToString:self.currentPath];
+        c.textLabel.text = playing ? [@"\u266B " stringByAppendingString:name] : name;
+        c.textLabel.font = [UIFont systemFontOfSize:15];
+    } else if (ip.row == 0) {
         c.textLabel.text = [NSString stringWithFormat:@"Theme: %@  \u203A", self.theme == 1 ? @"Black" : @"Blue"];
         c.textLabel.font = [UIFont boldSystemFontOfSize:15];
     } else {
-        c.textLabel.text = [self displayNameForPath:self.songs[ip.row - 1]];
+        NSDictionary *pl = self.playlists[ip.row - 1];
+        c.textLabel.text = [NSString stringWithFormat:@"%@  (%lu)  \u203A", pl[@"name"], (unsigned long)[pl[@"songs"] count]];
         c.textLabel.font = [UIFont systemFontOfSize:15];
     }
     return c;
@@ -275,30 +369,100 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 }
 
 - (void)activateSelectedRow {
-    if (self.selectedRow == 0) {
-        [self toggleTheme];
-    } else {
-        [self playIndex:self.selectedRow - 1];
-        self.table.hidden = YES;
+    if (![self inPlaylist]) {
+        if (self.selectedRow == 0) [self toggleTheme];
+        else [self enterPlaylist:self.selectedRow - 1];
+        return;
     }
+    if (self.selectedRow < 0) { [self leavePlaylist]; return; }
+    NSArray *songs = [self openSongs];
+    if (self.selectedRow >= (NSInteger)songs.count) return;
+    self.queue = songs;
+    self.queueName = self.playlists[self.openPlaylist][@"name"];
+    [self playPath:songs[self.selectedRow]];
+    [self setListVisible:NO];
 }
 
 - (void)selectRow:(NSInteger)row {
-    NSInteger count = (NSInteger)self.songs.count + 1;
-    row = MAX(0, MIN(row, count - 1));
+    BOOL inP = [self inPlaylist];
+    NSInteger count = inP ? (NSInteger)[self openSongs].count : (NSInteger)self.playlists.count + 1;
+    NSInteger minRow = inP ? -1 : 0;           // inside a playlist, row -1 is the pinned Leave bar
+    row = MAX(minRow, MIN(row, count - 1));
     self.selectedRow = row;
+    if (row < 0) {
+        NSIndexPath *old = [self.table indexPathForSelectedRow];
+        if (old) [self.table deselectRowAtIndexPath:old animated:NO];
+        [self highlightLeaveBar:YES];
+        return;
+    }
+    [self highlightLeaveBar:NO];
     NSIndexPath *ip = [NSIndexPath indexPathForRow:row inSection:0];
     [self.table selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionMiddle];
 }
 
+- (void)highlightLeaveBar:(BOOL)on {
+    self.leaveBar.backgroundColor = on ? [UIColor colorWithRed:0.25 green:0.4 blue:0.85 alpha:1]
+                                       : [UIColor colorWithWhite:0.12 alpha:0.97];
+}
+
+#pragma mark - Playlists
+
+// Sizes the list for the current level and shows/hides the pinned Leave bar.
+- (void)layoutList {
+    BOOL inP = [self inPlaylist];
+    CGRect c = self.coverRect;
+    self.table.frame = inP ? CGRectMake(c.origin.x, c.origin.y + kBarH, c.size.width, c.size.height - kBarH) : c;
+    self.leaveBar.hidden = self.table.hidden || !inP;
+    self.leaveName.text = inP ? self.playlists[self.openPlaylist][@"name"] : @"";
+    [self highlightLeaveBar:NO];
+}
+
+- (void)setListVisible:(BOOL)visible {
+    self.table.hidden = !visible;
+    self.leaveBar.hidden = !visible || ![self inPlaylist];
+}
+
+- (void)enterPlaylist:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.playlists.count) return;
+    self.openPlaylist = index;
+    [self layoutList];
+    [self.table reloadData];
+    NSArray *songs = [self openSongs];
+    NSInteger start = 0;
+    if (self.currentPath) {
+        NSUInteger i = [songs indexOfObject:self.currentPath];
+        if (i != NSNotFound) start = (NSInteger)i;     // open on the song that is playing, if it is in here
+    }
+    [self selectRow:(songs.count > 0 ? start : -1)];
+}
+
+- (void)leavePlaylist {
+    if (![self inPlaylist]) return;
+    NSInteger row = self.openPlaylist + 1;             // land back on the playlist we just left
+    self.openPlaylist = -1;
+    [self layoutList];
+    [self.table reloadData];
+    [self selectRow:row];
+}
+
 #pragma mark - Playback
 
-- (void)playIndex:(NSInteger)idx {
-    if (self.songs.count == 0) return;
-    if (idx < 0) idx = (NSInteger)self.songs.count - 1;
-    if (idx >= (NSInteger)self.songs.count) idx = 0;
+// Plays a song of the queue, wrapping around at both ends.
+- (void)playQueueIndex:(NSInteger)idx {
+    NSInteger n = (NSInteger)self.queue.count;
+    if (n == 0) return;
+    if (idx < 0) idx = n - 1;
+    if (idx >= n) idx = 0;
+    [self playPath:self.queue[idx]];
+}
 
-    NSString *path = self.songs[idx];
+- (NSInteger)queueIndexOfCurrent {
+    if (!self.currentPath) return -1;
+    NSUInteger i = [self.queue indexOfObject:self.currentPath];
+    return i == NSNotFound ? -1 : (NSInteger)i;
+}
+
+- (void)playPath:(NSString *)path {
     NSError *err = nil;
     AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:&err];
     if (!p) {
@@ -312,7 +476,7 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     self.player.volume = self.volume;
     [self.player prepareToPlay];
     [self.player play];
-    self.currentIndex = idx;
+    self.currentPath = path;
     [self updateNowPlayingInfoForPath:path];
 }
 
@@ -361,19 +525,26 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 
 - (void)togglePlayPause {
     if (!self.player) {
-        [self playIndex:MAX(0, self.selectedRow - 1)];
+        if ([self inPlaylist] && [self openSongs].count > 0) {     // list open inside a playlist: play from the highlighted song
+            self.queue = [self openSongs];
+            self.queueName = self.playlists[self.openPlaylist][@"name"];
+            [self playQueueIndex:MAX(0, self.selectedRow)];
+        } else {
+            [self playQueueIndex:0];
+        }
         return;
     }
     if (self.player.playing) [self.player pause]; else [self.player play];
 }
 
-- (void)nextTrack { [self playIndex:self.currentIndex + 1]; }
+- (void)nextTrack { [self playQueueIndex:[self queueIndexOfCurrent] + 1]; }
 
 - (void)previousTrack {
     if (self.player && self.player.currentTime > 3.0) {
         self.player.currentTime = 0;
     } else {
-        [self playIndex:self.currentIndex - 1];
+        NSInteger i = [self queueIndexOfCurrent];
+        [self playQueueIndex:(i < 0 ? 0 : i - 1)];
     }
 }
 
@@ -418,10 +589,19 @@ static NSString *FormatTime(NSTimeInterval t) {
 }
 
 - (void)toggleMenu {
-    self.table.hidden = !self.table.hidden;
-    if (!self.table.hidden) {
-        [self.table reloadData];
-        [self selectRow:(self.currentIndex >= 0 ? self.currentIndex + 1 : MAX(self.selectedRow, 0))];
+    if (!self.table.hidden) { [self setListVisible:NO]; return; }
+    [self refreshLibrary];                      // picks up songs added since the last time
+    [self setListVisible:YES];
+    [self layoutList];
+    [self.table reloadData];
+    if ([self inPlaylist]) {
+        NSUInteger i = self.currentPath ? [[self openSongs] indexOfObject:self.currentPath] : NSNotFound;
+        [self selectRow:(i != NSNotFound ? (NSInteger)i : ([self openSongs].count > 0 ? 0 : -1))];
+    } else {
+        NSInteger row = 1;                      // highlight the playlist that is playing
+        for (NSUInteger k = 0; k < self.playlists.count; k++)
+            if ([self.playlists[k][@"name"] isEqualToString:self.queueName]) { row = (NSInteger)k + 1; break; }
+        [self selectRow:row];
     }
 }
 

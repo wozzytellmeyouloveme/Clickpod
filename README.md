@@ -16,13 +16,20 @@ Plays `.mp3`, `.m4a`, `.aac`, `.wav` and `.aif` files. Shows the album cover, so
 
 | Control | What it does |
 |---|---|
-| **MENU** (top of the wheel) | Open / close the list. The first row is **Theme: Blue / Black**, the rest are your songs |
+| **MENU** (top of the wheel) | Open / close the list. The first row is **Theme: Blue / Black**, then your playlists (**All Songs** first) |
 | Slide a finger around the ring | Move through the list. With the list closed, it changes the volume |
-| **Center button** | Play / pause. With the list open, it plays the highlighted song or switches the theme |
+| **Center button** | Play / pause. With the list open, it opens the highlighted playlist, plays the highlighted song, switches the theme, or leaves the playlist when the pinned **Leave playlist** bar is highlighted |
 | **Right / left** | Next / previous track. Hold either one to fast-forward or rewind |
 | **Bottom** | Play / pause |
 
-The list starts on your first song. Slide counter-clockwise to reach the Theme row at the top.
+The list starts on **All Songs**. Slide counter-clockwise to reach the Theme row at the top.
+
+## Playlists
+
+- **All Songs** is the default playlist. It holds every song the app can find, and it is rebuilt each time you open the list, so songs you add later show up in it automatically.
+- Open a playlist with the center button. Inside it, a **Leave playlist** bar is pinned at the top of the list and does not scroll with the songs. Slide counter-clockwise past the first song to highlight it and press the center button, or tap it.
+- Next / previous follow the playlist you started the song from. New songs join that playlist's queue too.
+- **Make your own playlists with folders:** every sub-folder of `/var/mobile/Music` becomes a playlist with the folder's name, for example `/var/mobile/Music/Workout/song.mp3` goes into a playlist called Workout (and into All Songs as well). Remember to run `chown -R mobile:mobile /var/mobile/Music` after copying.
 
 Songs are read from `/var/mobile/Music`, `/var/mobile/Media/Music`, `/var/mobile/Media/Downloads` and the app's Documents folder. Album art and names come from the tags in each file.
 
