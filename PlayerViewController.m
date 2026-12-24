@@ -15,6 +15,7 @@ static const CGFloat kTextX0  = 219.0, kTextY0  = 812.0, kTextX1  = 1031.0, kTex
 
 static NSString *const kThemeKey = @"ClickPodTheme";   // 0 = blue, 1 = black
 static NSString *const kAllSongsName = @"All Songs";   // the default playlist
+static NSString *const kUserPlaylistsKey = @"ClickPodUserPlaylists";   // playlists made on the phone
 static const CGFloat kBarH = 38.0;                     // height of the pinned "Leave playlist" bar (same as a list row)
 
 typedef NS_ENUM(NSInteger, WheelZone) {
@@ -50,6 +51,14 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 @property (nonatomic, assign) NSInteger selectedRow;
 @property (nonatomic, strong) UIView *leaveBar;
 @property (nonatomic, strong) UILabel *leaveName;
+@property (nonatomic, strong) UIButton *leaveBtn;
+@property (nonatomic, strong) NSMutableArray *userPlaylists;   // playlists made on the phone: @{@"name", @"songs"} (saved in NSUserDefaults)
+@property (nonatomic, copy) NSString *pickerSong;              // non-nil while the "add to playlist" picker is showing
+@property (nonatomic, strong) NSArray *pickerRows;
+@property (nonatomic, assign) NSInteger pickerReturnRow;
+@property (nonatomic, copy) NSString *pendingSong;             // song waiting for the name of a new playlist
+@property (nonatomic, assign) NSInteger pendingDelete;         // index into userPlaylists waiting for delete confirmation
+@property (nonatomic, assign) BOOL held;                       // the center button was held (options opened), so do not also "click"
 @property (nonatomic, assign) float volume;
 @property (nonatomic, strong) NSTimer *uiTimer;
 
@@ -139,6 +148,9 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     self.table.separatorColor = [UIColor colorWithWhite:1 alpha:0.15];
     self.table.rowHeight = 38;
     [self.view addSubview:self.table];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(tableLongPress:)];
+    lp.minimumPressDuration = 0.6;
+    [self.table addGestureRecognizer:lp];
 
     // pinned "Leave playlist" bar: sits above the list and does not scroll with it
     self.leaveBar = [[UIView alloc] initWithFrame:CGRectMake(cover.origin.x, cover.origin.y, cover.size.width, kBarH)];
@@ -151,7 +163,8 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     leaveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [leaveBtn setTitle:@"\u2039  Leave playlist" forState:UIControlStateNormal];
     [leaveBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [leaveBtn addTarget:self action:@selector(leavePlaylist) forControlEvents:UIControlEventTouchUpInside];
+    [leaveBtn addTarget:self action:@selector(barTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.leaveBtn = leaveBtn;
     [self.leaveBar addSubview:leaveBtn];
     self.leaveName = [[UILabel alloc] initWithFrame:CGRectMake(cover.size.width * 0.5, 0, cover.size.width * 0.5 - 14, kBarH)];
     self.leaveName.backgroundColor = [UIColor clearColor];
@@ -165,9 +178,11 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     barLine.userInteractionEnabled = NO;
     [self.leaveBar addSubview:barLine];
     [self.view addSubview:self.leaveBar];
+    [self.view bringSubviewToFront:self.hudLabel];   // messages such as "Added to ..." show over the list
 
     self.volume = 0.8f;
     self.openPlaylist = -1;
+    [self loadUserPlaylists];
     self.playlists = [NSMutableArray array];
     self.queueName = kAllSongsName;
     [self rescanLibrary];
@@ -298,6 +313,14 @@ typedef NS_ENUM(NSInteger, WheelZone) {
         [list sortUsingComparator:byName];
         [self.playlists addObject:@{ @"name": name, @"songs": list }];
     }
+    // playlists made on the phone (songs whose files are gone are left out of the list but stay saved)
+    for (NSUInteger i = 0; i < self.userPlaylists.count; i++) {
+        NSDictionary *u = self.userPlaylists[i];
+        NSMutableArray *present = [NSMutableArray array];
+        for (NSString *path in u[@"songs"])
+            if ([fm fileExistsAtPath:path]) [present addObject:path];
+        [self.playlists addObject:@{ @"name": u[@"name"], @"songs": present, @"user": @(i) }];
+    }
 }
 
 // Re-reads the folders (picks up new songs) and keeps the open playlist and the play queue pointing at the right lists.
@@ -329,10 +352,114 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     return [[path lastPathComponent] stringByDeletingPathExtension];
 }
 
-#pragma mark - Table (top level: theme + playlists. Inside a playlist: its songs under the pinned Leave bar)
+#pragma mark - Saved playlists
+
+- (void)loadUserPlaylists {
+    self.userPlaylists = [NSMutableArray array];
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kUserPlaylistsKey];
+    for (id d in saved) {
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        NSString *name = d[@"name"];
+        NSArray *songs = d[@"songs"];
+        if (![name isKindOfClass:[NSString class]]) continue;
+        NSMutableArray *list = [NSMutableArray arrayWithArray:([songs isKindOfClass:[NSArray class]] ? songs : @[])];
+        [self.userPlaylists addObject:[@{ @"name": name, @"songs": list } mutableCopy]];
+    }
+}
+
+- (void)saveUserPlaylists {
+    [[NSUserDefaults standardUserDefaults] setObject:self.userPlaylists forKey:kUserPlaylistsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+- (NSString *)uniquePlaylistName:(NSString *)base {
+    NSString *name = base;
+    int n = 2;
+    for (;;) {
+        BOOL taken = NO;
+        for (NSDictionary *pl in self.playlists)
+            if ([pl[@"name"] caseInsensitiveCompare:name] == NSOrderedSame) { taken = YES; break; }
+        if (!taken) return name;
+        name = [NSString stringWithFormat:@"%@ %d", base, n++];
+    }
+}
+
+- (void)createPlaylistNamed:(NSString *)typed withSong:(NSString *)song {
+    NSString *base = [typed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (base.length == 0) base = [NSString stringWithFormat:@"Playlist %lu", (unsigned long)self.userPlaylists.count + 1];
+    NSString *name = [self uniquePlaylistName:base];
+    NSMutableArray *songs = [NSMutableArray array];
+    if (song) [songs addObject:song];
+    [self.userPlaylists addObject:[@{ @"name": name, @"songs": songs } mutableCopy]];
+    [self saveUserPlaylists];
+
+    if ([self inPicker]) {                       // came from "Add to playlist > New playlist"
+        [self closePicker];
+        [self showHUD:[NSString stringWithFormat:@"Added to %@", name]];
+        return;
+    }
+    [self refreshLibrary];
+    [self layoutList];
+    [self.table reloadData];
+    NSInteger row = 1;
+    for (NSUInteger k = 0; k < self.playlists.count; k++)
+        if ([self.playlists[k][@"name"] isEqualToString:name]) { row = (NSInteger)k + 1; break; }
+    [self selectRow:row];
+}
+
+- (void)askNewPlaylistName {
+    UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"New playlist" message:nil delegate:self
+                                       cancelButtonTitle:@"Cancel" otherButtonTitles:@"Create", nil];
+    av.tag = 1;
+    av.alertViewStyle = UIAlertViewStylePlainTextInput;
+    UITextField *tf = [av textFieldAtIndex:0];
+    tf.text = [NSString stringWithFormat:@"Playlist %lu", (unsigned long)self.userPlaylists.count + 1];
+    tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    [av show];
+}
+
+- (void)confirmDeleteUserPlaylist:(NSInteger)u name:(NSString *)name {
+    self.pendingDelete = u;
+    UIAlertView *av = [[UIAlertView alloc] initWithTitle:@"Delete playlist?"
+                                                 message:[NSString stringWithFormat:@"\"%@\" will be deleted. The songs stay on your phone.", name]
+                                                delegate:self cancelButtonTitle:@"Cancel" otherButtonTitles:@"Delete", nil];
+    av.tag = 2;
+    [av show];
+}
+
+- (void)alertView:(UIAlertView *)av clickedButtonAtIndex:(NSInteger)i {
+    BOOL cancelled = (i == av.cancelButtonIndex);
+    if (av.tag == 1) {                                   // new playlist name
+        NSString *song = self.pendingSong;
+        self.pendingSong = nil;
+        if (cancelled) return;
+        [self createPlaylistNamed:[av textFieldAtIndex:0].text withSong:song];
+    } else if (av.tag == 2) {                            // delete confirmation
+        if (cancelled) return;
+        NSInteger u = self.pendingDelete;
+        if (u < 0 || u >= (NSInteger)self.userPlaylists.count) return;
+        NSString *name = self.userPlaylists[u][@"name"];
+        [self.userPlaylists removeObjectAtIndex:u];
+        [self saveUserPlaylists];
+        if ([self.queueName isEqualToString:name]) self.queueName = kAllSongsName;
+        NSInteger row = self.selectedRow;
+        [self refreshLibrary];
+        [self layoutList];
+        [self.table reloadData];
+        [self selectRow:row];
+        [self showHUD:@"Playlist deleted"];
+    }
+}
+
+#pragma mark - Table (top level: theme, playlists, "+ New playlist". Inside a playlist: its songs under the pinned Leave bar. Picker: where to add a song, under the pinned Cancel bar)
+
+- (BOOL)inPicker { return self.pickerSong != nil; }
+- (BOOL)hasBar { return [self inPicker] || [self inPlaylist]; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
-    return [self inPlaylist] ? (NSInteger)[self openSongs].count : (NSInteger)self.playlists.count + 1;
+    if ([self inPicker]) return (NSInteger)self.pickerRows.count;
+    if ([self inPlaylist]) return (NSInteger)[self openSongs].count;
+    return (NSInteger)self.playlists.count + 2;            // theme + playlists + "New playlist"
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
@@ -340,25 +467,32 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     if (!c) {
         c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"c"];
         c.backgroundColor = [UIColor clearColor];
-        c.textLabel.textColor = [UIColor whiteColor];
-        c.textLabel.font = [UIFont systemFontOfSize:15];
         UIView *sel = [[UIView alloc] init];
         sel.backgroundColor = [UIColor colorWithRed:0.25 green:0.4 blue:0.85 alpha:1];
         c.selectedBackgroundView = sel;
     }
-    if ([self inPlaylist]) {
+    c.textLabel.textColor = [UIColor whiteColor];
+    c.textLabel.font = [UIFont systemFontOfSize:15];
+
+    if ([self inPicker]) {
+        NSDictionary *r = self.pickerRows[ip.row];
+        c.textLabel.text = r[@"title"];
+        if ([r[@"type"] isEqualToString:@"remove"]) c.textLabel.textColor = [UIColor colorWithRed:1.0 green:0.5 blue:0.45 alpha:1];
+        if ([r[@"type"] isEqualToString:@"new"]) c.textLabel.font = [UIFont boldSystemFontOfSize:15];
+    } else if ([self inPlaylist]) {
         NSString *path = [self openSongs][ip.row];
         NSString *name = [self displayNameForPath:path];
         BOOL playing = [path isEqualToString:self.currentPath];
         c.textLabel.text = playing ? [@"\u266B " stringByAppendingString:name] : name;
-        c.textLabel.font = [UIFont systemFontOfSize:15];
     } else if (ip.row == 0) {
         c.textLabel.text = [NSString stringWithFormat:@"Theme: %@  \u203A", self.theme == 1 ? @"Black" : @"Blue"];
+        c.textLabel.font = [UIFont boldSystemFontOfSize:15];
+    } else if (ip.row == (NSInteger)self.playlists.count + 1) {
+        c.textLabel.text = @"+  New playlist";
         c.textLabel.font = [UIFont boldSystemFontOfSize:15];
     } else {
         NSDictionary *pl = self.playlists[ip.row - 1];
         c.textLabel.text = [NSString stringWithFormat:@"%@  (%lu)  \u203A", pl[@"name"], (unsigned long)[pl[@"songs"] count]];
-        c.textLabel.font = [UIFont systemFontOfSize:15];
     }
     return c;
 }
@@ -369,12 +503,14 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 }
 
 - (void)activateSelectedRow {
+    if (self.selectedRow < 0) { [self barTapped]; return; }       // the pinned Leave / Cancel bar
+    if ([self inPicker]) { [self activatePickerRow]; return; }
     if (![self inPlaylist]) {
         if (self.selectedRow == 0) [self toggleTheme];
+        else if (self.selectedRow == (NSInteger)self.playlists.count + 1) { self.pendingSong = nil; [self askNewPlaylistName]; }
         else [self enterPlaylist:self.selectedRow - 1];
         return;
     }
-    if (self.selectedRow < 0) { [self leavePlaylist]; return; }
     NSArray *songs = [self openSongs];
     if (self.selectedRow >= (NSInteger)songs.count) return;
     self.queue = songs;
@@ -384,9 +520,9 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 }
 
 - (void)selectRow:(NSInteger)row {
-    BOOL inP = [self inPlaylist];
-    NSInteger count = inP ? (NSInteger)[self openSongs].count : (NSInteger)self.playlists.count + 1;
-    NSInteger minRow = inP ? -1 : 0;           // inside a playlist, row -1 is the pinned Leave bar
+    BOOL bar = [self hasBar];
+    NSInteger count = [self tableView:self.table numberOfRowsInSection:0];
+    NSInteger minRow = bar ? -1 : 0;           // with a pinned bar, row -1 is that bar
     row = MAX(minRow, MIN(row, count - 1));
     self.selectedRow = row;
     if (row < 0) {
@@ -407,19 +543,30 @@ typedef NS_ENUM(NSInteger, WheelZone) {
 
 #pragma mark - Playlists
 
-// Sizes the list for the current level and shows/hides the pinned Leave bar.
+// Sizes the list for the current level and shows/hides the pinned bar (Leave playlist, or Cancel in the picker).
 - (void)layoutList {
-    BOOL inP = [self inPlaylist];
+    BOOL bar = [self hasBar];
     CGRect c = self.coverRect;
-    self.table.frame = inP ? CGRectMake(c.origin.x, c.origin.y + kBarH, c.size.width, c.size.height - kBarH) : c;
-    self.leaveBar.hidden = self.table.hidden || !inP;
-    self.leaveName.text = inP ? self.playlists[self.openPlaylist][@"name"] : @"";
+    self.table.frame = bar ? CGRectMake(c.origin.x, c.origin.y + kBarH, c.size.width, c.size.height - kBarH) : c;
+    self.leaveBar.hidden = self.table.hidden || !bar;
+    if ([self inPicker]) {
+        [self.leaveBtn setTitle:@"\u2039  Cancel" forState:UIControlStateNormal];
+        self.leaveName.text = [self displayNameForPath:self.pickerSong];
+    } else {
+        [self.leaveBtn setTitle:@"\u2039  Leave playlist" forState:UIControlStateNormal];
+        self.leaveName.text = [self inPlaylist] ? self.playlists[self.openPlaylist][@"name"] : @"";
+    }
     [self highlightLeaveBar:NO];
 }
 
 - (void)setListVisible:(BOOL)visible {
     self.table.hidden = !visible;
-    self.leaveBar.hidden = !visible || ![self inPlaylist];
+    self.leaveBar.hidden = !visible || ![self hasBar];
+}
+
+- (void)barTapped {
+    if ([self inPicker]) [self closePicker];
+    else [self leavePlaylist];
 }
 
 - (void)enterPlaylist:(NSInteger)index {
@@ -443,6 +590,91 @@ typedef NS_ENUM(NSInteger, WheelZone) {
     [self layoutList];
     [self.table reloadData];
     [self selectRow:row];
+}
+
+#pragma mark - Options (hold the center button, or touch and hold a row)
+
+- (void)centerHeld {
+    self.holdTimer = nil;
+    self.held = YES;
+    [self showOptionsForSelectedRow];
+}
+
+- (void)tableLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSIndexPath *ip = [self.table indexPathForRowAtPoint:[g locationInView:self.table]];
+    if (!ip) return;
+    [self selectRow:ip.row];
+    [self showOptionsForSelectedRow];
+}
+
+- (void)showOptionsForSelectedRow {
+    if (self.table.hidden || [self inPicker]) return;
+    if ([self inPlaylist]) {
+        NSArray *songs = [self openSongs];
+        if (self.selectedRow >= 0 && self.selectedRow < (NSInteger)songs.count) [self openPickerForSong:songs[self.selectedRow]];
+        return;
+    }
+    NSInteger i = self.selectedRow - 1;                 // top level: hold a playlist to delete it
+    if (i < 0 || i >= (NSInteger)self.playlists.count) return;
+    NSDictionary *pl = self.playlists[i];
+    if (pl[@"user"]) [self confirmDeleteUserPlaylist:[pl[@"user"] integerValue] name:pl[@"name"]];
+    else [self showHUD:@"Can't delete this one"];
+}
+
+- (void)openPickerForSong:(NSString *)song {
+    self.pickerReturnRow = self.selectedRow;
+    self.pickerSong = song;
+    NSMutableArray *rows = [NSMutableArray array];
+    NSDictionary *cur = [self inPlaylist] ? self.playlists[self.openPlaylist] : nil;
+    if (cur[@"user"])
+        [rows addObject:@{ @"type": @"remove", @"title": [NSString stringWithFormat:@"Remove from %@", cur[@"name"]] }];
+    for (NSDictionary *pl in self.playlists) {
+        if (!pl[@"user"]) continue;
+        BOOL has = [pl[@"songs"] containsObject:song];
+        [rows addObject:@{ @"type": @"add", @"user": pl[@"user"], @"name": pl[@"name"], @"has": @(has),
+                           @"title": [NSString stringWithFormat:@"%@%@", has ? @"\u2713 " : @"Add to ", pl[@"name"]] }];
+    }
+    [rows addObject:@{ @"type": @"new", @"title": @"+  New playlist\u2026" }];
+    self.pickerRows = rows;
+    [self layoutList];
+    [self.table reloadData];
+    [self selectRow:0];
+}
+
+- (void)closePicker {
+    self.pickerSong = nil;
+    self.pickerRows = nil;
+    NSInteger row = self.pickerReturnRow;
+    [self refreshLibrary];
+    [self layoutList];
+    [self.table reloadData];
+    [self selectRow:row];
+}
+
+- (void)activatePickerRow {
+    if (self.selectedRow < 0 || self.selectedRow >= (NSInteger)self.pickerRows.count) return;
+    NSDictionary *r = self.pickerRows[self.selectedRow];
+    NSString *type = r[@"type"];
+    NSString *song = self.pickerSong;
+
+    if ([type isEqualToString:@"new"]) {
+        self.pendingSong = song;
+        [self askNewPlaylistName];
+    } else if ([type isEqualToString:@"remove"]) {
+        NSInteger u = [self.playlists[self.openPlaylist][@"user"] integerValue];
+        [self.userPlaylists[u][@"songs"] removeObject:song];
+        [self saveUserPlaylists];
+        [self closePicker];
+        [self showHUD:@"Removed"];
+    } else {
+        NSInteger u = [r[@"user"] integerValue];
+        if ([r[@"has"] boolValue]) { [self showHUD:[NSString stringWithFormat:@"Already in %@", r[@"name"]]]; return; }
+        [self.userPlaylists[u][@"songs"] addObject:song];
+        [self saveUserPlaylists];
+        [self closePicker];
+        [self showHUD:[NSString stringWithFormat:@"Added to %@", r[@"name"]]];
+    }
 }
 
 #pragma mark - Playback
@@ -581,6 +813,8 @@ static NSString *FormatTime(NSTimeInterval t) {
 }
 
 - (void)showHUD:(NSString *)text {
+    CGFloat w = MIN(self.coverRect.size.width - 16.0, MAX(120.0, [text sizeWithFont:self.hudLabel.font].width + 28.0));
+    self.hudLabel.frame = CGRectMake(CGRectGetMidX(self.coverRect) - w / 2.0, CGRectGetMidY(self.coverRect) - 17.0, w, 34.0);
     self.hudLabel.text = text;
     self.hudLabel.alpha = 1;
     [UIView animateWithDuration:0.6 delay:0.8 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
@@ -635,11 +869,16 @@ static NSString *FormatTime(NSTimeInterval t) {
     self.totalRotation = 0;
     self.rotationAccumulator = 0;
     self.seeking = NO;
+    self.held = NO;
     self.lastAngle = [self angleForPoint:pt];
 
     if (z == WheelZonePrev || z == WheelZoneNext) {
         [self.holdTimer invalidate];
         self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(beginSeek) userInfo:nil repeats:NO];
+    }
+    if (z == WheelZoneCenter && !self.table.hidden) {      // hold the center button: options for the highlighted row
+        [self.holdTimer invalidate];
+        self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(centerHeld) userInfo:nil repeats:NO];
     }
 }
 
@@ -706,11 +945,13 @@ static NSString *FormatTime(NSTimeInterval t) {
     CGPoint pt = [touch locationInView:self.view];
     WheelZone upZone = [self zoneForPoint:pt];
 
+    BOOL wasHeld = self.held;
     self.activeTouch = nil;
     self.seeking = NO;
     self.rotating = NO;
+    self.held = NO;
 
-    if (cancelled || wasSeeking || wasRotating) return;
+    if (cancelled || wasSeeking || wasRotating || wasHeld) return;
     if (upZone != downZone) return;
 
     switch (downZone) {
